@@ -1,17 +1,16 @@
-# chat-demo
+# chat-demo (Graph & DAG Edition)
 
 English | [简体中文](README.zh-CN.md)
 
-A static chat demo powered by the DeepSeek API. No application backend is required: the browser connects directly to the configured API service.
+A static, frontend-only **node/DAG conversation graph** chat app built on top of DeepSeek's official `chat-demo`. No application backend is required: the browser connects directly to the configured API service.
 
-You can [try the app online](https://deepseek-ai.github.io/chat-demo/) or download the archive from [Releases](https://github.com/deepseek-ai/deepseek-chat-demo/releases), extract it, and double-click `index.html` to use it locally without installation or a build. Enter your API key in Settings before your first chat.
+Designed to solve the linear-chat problem where asking one follow-up on a long model reply quickly buries the original answer and your other questions, this app pairs the familiar linear reading column with a **live split-screen DAG conversation graph**, **selection-anchored background branching**, **concurrent multi-branch streaming**, and **multi-branch DAG merge with LCA context deduplication**. Enter your API key in Settings before your first chat.
 
 ## Getting started
 
 Install Node.js 22.12+ and pnpm, then run:
 
 ```sh
-git clone https://github.com/deepseek-ai/chat-demo.git
 cd chat-demo
 pnpm install
 pnpm dev
@@ -22,12 +21,26 @@ Open http://localhost:8090.
 To build the static site:
 
 ```sh
+# Linux / macOS
 pnpm build
+
+# Windows PowerShell
+$env:NODE_ENV='production'; pnpm exec rspack build -c rspack.config.ts
 ```
 
 The output is written to `dist/`. Deploy it to a static web server or open `dist/index.html` directly. Opening the file directly requires browser support for storage on `file://` pages and an API service that permits their cross-origin requests.
 
 ## Features
+
+### Conversation Graph & Non-Linear Exploration
+
+- **Split-screen live conversation graph**: Keeps the linear reading column on the left and pairs it with a `@xyflow/react` QA-node graph on the right (collapsible, resizable, fullscreen overlay, and mobile drawer). Shares the right-hand slot with the Search Results panel via tabs.
+- **Selection-anchored background follow-ups**: Highlight any text in an assistant reply to open a floating follow-up popover (custom question or quick prompts such as Explain / Give example). Background send preserves your current reading branch and scroll position so you can fire multiple questions while reading through a long answer. Anchored spans remain highlighted non-invasively (via `CSS.highlights` with a rect-overlay fallback) for click-to-branch navigation, paired with quote return cards on user messages, derived-branch capsules, and inline branch creation on every reply.
+- **Concurrent multi-branch streaming**: Streaming controllers and flush queues are tracked per reply ID, enabling multiple branches within the same session to stream concurrently with independent stop/retry controls without locking the main input or branch switching on the active reading path.
+- **Multi-branch DAG merge**: Multi-select 2+ completed branches (`Ctrl/Cmd + click` or toolbar toggle) to ask a synthesis question. Renders dashed DAG merge edges and deduplicates shared ancestor history via Lowest Common Ancestor (LCA) so common turns are sent once while each branch's unique turns stay clearly grouped.
+- **High-performance graph rendering**: Decouples graph topology/layout from streaming token updates (`WeakMap` topology cache and $O(V + E)$ layered auto-layout), throttles live card snippets at 180ms with zero re-renders on idle cards, commits manual node positions only on drag end, and enables viewport culling beyond 25 nodes.
+
+### Core Chat Capabilities
 
 - Multiple conversations with automatic titles, renaming, and deletion; edit prompts, regenerate replies, and switch between message branches.
 - Streaming replies, deep thinking, smart search, link reading, and source citations; stop generation or continue eligible replies.
@@ -37,11 +50,11 @@ The output is written to `dist/`. Deploy it to a static web server or open `dist
 
 ## Data and storage
 
-Your API key and settings are stored in the browser's localStorage. Conversations and original attachments are stored in IndexedDB. Local data is isolated by browser profile and site origin. Sending messages, uploading attachments, and using speech features sends the relevant content to the configured API service.
+Your API key and settings (including side panel width preference) are stored in the browser's `localStorage`. Conversations, branch/DAG links, text anchors, manual node positions, and original attachments are stored in IndexedDB. Local data is isolated by browser profile and site origin. Sending messages, uploading attachments, and using speech features sends the relevant content to the configured API service.
 
-History import and export in Settings use ZIP archives. After confirmation and successful validation, importing replaces all local conversations and attachments. Exports include conversations and locally available original images, but exclude API keys, settings, and original non-image attachments. See the [history import/export documentation (Chinese)](src/services/chat/history/README.md) for the archive format and preservation details.
+History import and export in Settings use `export_format_version: 3` ZIP archives. After confirmation and successful validation, importing replaces all local conversations and attachments. Exports preserve optional graph metadata (`anchor`, `merge_parent_ids`, and `node_layouts`) alongside conversations and locally available original images while staying backward-compatible with standard DeepSeek archives; API keys, settings, and original non-image attachments are excluded. See the [history import/export documentation (Chinese)](src/services/chat/history/README.md) for archive format and preservation details.
 
-Settings → Data → Delete all chats clears all local conversations, original attachments, and unsent drafts after confirmation. It stops ongoing replies and returns to a new chat. Your API key and settings are preserved; files already uploaded to the API service are not deleted.
+Settings → Data → Delete all chats clears all local conversations, original attachments, and unsent drafts after confirmation. It stops all ongoing replies and returns to a new chat. Your API key and settings are preserved; files already uploaded to the API service are not deleted.
 
 ## Development
 
@@ -60,15 +73,22 @@ Chat uses `deepseek-flash` by default through Anthropic-compatible Messages / Fi
 ```text
 src/
   app/                 Application layout, themes, and global styles
-  components/          Chat, settings, Markdown, and other UI components
+  components/
+    graph/             Conversation graph canvas, QA node cards, merge composer, and panel state
+    messages/          Message list, selection popover, anchor highlights, and branch controls
+    ...                Chat input, search panel, settings, sidebar, Markdown, and base UI components
   i18n/                English and Chinese translations
   services/
     api/               API requests, SSE, and protocol types
-    chat/              Conversations, message branches, storage, and history import/export
+    chat/              Sessions, multi-stream store, branch/DAG layout, LCA context, and history archive
     markdown/          Markdown parsing, syntax highlighting, and diagrams
     speech/            Audio recording and read-aloud playback
   utils/               Shared utilities
 ```
+
+## Acknowledgements
+
+This project is built on top of the official open-source [chat-demo](https://github.com/deepseek-ai/chat-demo) by [DeepSeek](https://github.com/deepseek-ai). Sincere thanks to the DeepSeek team for open-sourcing such a clean, production-grade frontend architecture (streaming Markdown rendering, deep thinking, web search citations, speech, and IndexedDB storage), which provided the solid foundation for these graph and multi-branch extensions.
 
 ## License
 
