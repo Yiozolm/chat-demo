@@ -35,6 +35,7 @@ export type SessionFile = {
   updated_at: Iso8601Utc
   /** 消息树，分支靠 parent_id */
   messages: ChatMessage[]
+  node_layouts?: Record<string, { x: number; y: number }>
 }
 
 export type ChatRole = 'USER' | 'ASSISTANT'
@@ -47,6 +48,13 @@ export type ChatMessageStatus =
   | 'INCOMPLETE'
   | 'CONTEXT_LENGTH_EXCEEDED'
   | 'TIMEOUT'
+
+export type ArchiveTextAnchor = {
+  quote: string
+  prefix: string
+  suffix: string
+  start_offset?: number
+}
 
 export type ChatMessage = {
   /** 会话内自增 */
@@ -62,6 +70,8 @@ export type ChatMessage = {
   inserted_at: Iso8601Utc
   /** 按发生顺序排列 */
   fragments: Fragment[]
+  anchor?: ArchiveTextAnchor
+  merge_parent_ids?: number[]
 }
 
 /** 用户的提问 */

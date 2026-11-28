@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslate } from '../i18n/index.js'
 import { useSettings } from '../services/settings.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
@@ -9,7 +9,9 @@ import {
   selectSession,
   useChatStore,
 } from '../services/chat/store.js'
-import { SearchPanel } from '../components/search/SearchPanel.js'
+import { GraphPanel } from '../components/graph/GraphPanel.js'
+import { useGraphPanel } from '../components/graph/graphPanelState.js'
+import { PreserveReadingPositionContext } from '../components/messages/scrollContext.js'
 import { closeSearchPanel } from '../components/search/searchPanelState.js'
 import { SessionView } from '../components/session/SessionView.js'
 import { MobileHeader } from '../components/session/MobileHeader.js'
@@ -45,10 +47,8 @@ export const App = () => {
     state.activeId === null ? false : state.sessionLoadErrors[state.activeId] === true
   )
   const frameRef = useMobileViewport(isMobile)
-  const streaming = useChatStore((state) =>
-    state.activeId === null ? false : Object.hasOwn(state.streaming, state.activeId)
-  )
   const activeId = useChatStore((state) => state.activeId)
+  const preserveReadingPosition = useRef<(() => void) | null>(null)
 
   usePreventPageScroll(isMobile)
 
@@ -61,7 +61,16 @@ export const App = () => {
   useEffect(bindChatPersistence, [])
 
   // 搜索结果面板只属于当前会话
-  useEffect(closeSearchPanel, [activeId])
+  useEffect(() => {
+    closeSearchPanel()
+    useGraphPanel.setState({
+      mobileOpen: false,
+      maximized: false,
+      multiSelectMode: false,
+      selectedMergeIds: [],
+      scrollTargetMessageId: null,
+    })
+  }, [activeId])
   // 切换会话时停止朗读
   useEffect(stopReadAloud, [activeId])
   // 移动端选中会话、切换布局后收起抽屉
@@ -74,7 +83,7 @@ export const App = () => {
   }, [])
 
   return (
-    <>
+    <PreserveReadingPositionContext.Provider value={preserveReadingPosition}>
       <div ref={frameRef} className={styles.frame}>
         {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
         <main className={styles.main}>
@@ -120,20 +129,16 @@ export const App = () => {
                 </div>
               </div>
             ) : session ? (
-              <SessionView
-                session={session}
-                streaming={streaming}
-                siderCollapsed={siderCollapsed}
-              />
+              <SessionView key={session.id} session={session} siderCollapsed={siderCollapsed} />
             ) : (
               <Welcome />
             )}
           </div>
         </main>
-        <SearchPanel />
+        {session ? <GraphPanel sessionId={session.id} /> : null}
       </div>
       <SettingsDialog />
       <Toast />
-    </>
+    </PreserveReadingPositionContext.Provider>
   )
 }

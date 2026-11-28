@@ -206,29 +206,47 @@ const contextTokens = ({ usage }: AssistantMessage) =>
       usage.output_tokens
     : 0
 
-/** 消息按父节点优先重新编号为 1…n，保证 parent_id 小于 id。 */
+const mergeParents = (message: UserMessage, byId: Map<string, Message>) =>
+  message.mergeParentIds?.filter((id) => byId.get(id)?.role === 'assistant')
+
+/** Number both tree and merge parents first. The stack also handles deep histories. */
 const numberMessages = (messages: Message[]) => {
   const byId = new Map(messages.map((message) => [message.id, message]))
   const ids = new Map<string, number>()
   const ordered: Message[] = []
-  const visit = (message: Message, depth: number) => {
-    if (ids.has(message.id)) {
-      return
+  const visiting = new Set<string>()
+  for (const message of messages) {
+    const stack = [{ id: message.id, expanded: false }]
+    let frame = stack.pop()
+    while (frame) {
+      const { id, expanded } = frame
+      if (expanded) {
+        visiting.delete(id)
+        ids.set(id, ordered.push(byId.get(id) ?? fail('backupInvalidBranches')))
+      } else if (!ids.has(id)) {
+        const current = byId.get(id) ?? fail('backupInvalidBranches')
+        if (visiting.has(id)) {
+          fail('backupInvalidBranches')
+        }
+        visiting.add(id)
+        stack.push({ id, expanded: true })
+        const parents = current.role === 'user' ? (mergeParents(current, byId) ?? []) : []
+        for (const parentId of parents.reverse()) {
+          stack.push({ id: parentId, expanded: false })
+        }
+        if (current.parentId != null) {
+          stack.push({ id: current.parentId, expanded: false })
+        }
+      }
+      frame = stack.pop()
     }
-    if (message.parentId) {
-      const parent = byId.get(message.parentId)
-      // 父节点缺失或成环时数据已损坏。
-      visit(parent && depth < messages.length ? parent : fail('backupInvalidBranches'), depth + 1)
-    }
-    ids.set(message.id, ordered.push(message))
   }
-  messages.forEach((message) => visit(message, 0))
-  return { ordered, ids }
+  return { ordered, ids, byId }
 }
 
 export const toSessionFile = (original: Session, exportImage: ExportImage): SessionFile => {
   const session = normalizeSession(original)
-  const { ordered, ids } = numberMessages(session.messages)
+  const { ordered, ids, byId } = numberMessages(session.messages)
   const id = (message: Message) => ids.get(message.id) ?? fail('backupInvalidBranches')
   // 提问的开关取首个回答的请求设置。
   const firstReply = new Map<string, AssistantMessage>()
@@ -243,6 +261,8 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
       parent_id: message.parentId ? (ids.get(message.parentId) ?? null) : null,
     }
     const reply = message.role === 'assistant' ? message : firstReply.get(message.id)
+    const anchor = message.role === 'user' ? message.anchor : undefined
+    const parents = message.role === 'user' ? mergeParents(message, byId) : undefined
     return {
       ...tree,
       role: message.role === 'user' ? 'USER' : 'ASSISTANT',
@@ -253,6 +273,19 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
       inserted_at: iso(message.createdAt),
       fragments:
         message.role === 'user' ? userFragments(message, exportImage) : assistantFragments(message),
+      ...(anchor
+        ? {
+            anchor: {
+              quote: anchor.quote,
+              prefix: anchor.prefix,
+              suffix: anchor.suffix,
+              ...(anchor.startOffset === undefined ? {} : { start_offset: anchor.startOffset }),
+            },
+          }
+        : {}),
+      ...(parents
+        ? { merge_parent_ids: parents.map((id) => ids.get(id) ?? fail('backupInvalidBranches')) }
+        : {}),
     }
   })
   const current = getVisibleMessages(session).at(-1)
@@ -265,6 +298,18 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
     inserted_at: iso(session.createdAt),
     updated_at: iso(session.updatedAt),
     messages,
+    ...(session.nodeLayouts
+      ? {
+          node_layouts: Object.fromEntries(
+            Object.entries(session.nodeLayouts).flatMap(([key, position]) => {
+              const numericId = ids.get(key)
+              return numericId !== undefined && byId.get(key)?.role === 'user'
+                ? [[String(numericId), position] as const]
+                : []
+            })
+          ),
+        }
+      : {}),
   }
 }
 

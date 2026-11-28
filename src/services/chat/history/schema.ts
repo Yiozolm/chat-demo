@@ -1,6 +1,7 @@
 import { BackupError, fail } from './errors.js'
 import {
   EXPORT_FORMAT_VERSION,
+  type ArchiveTextAnchor,
   type ChatMessage,
   type FileEntry,
   type Fragment,
@@ -197,6 +198,24 @@ const fragment: Read<Fragment | null> = (value) => {
   }
 }
 
+const textAnchor: Read<ArchiveTextAnchor> = (value) => {
+  const item = record(value)
+  return {
+    quote: string(item.quote),
+    prefix: string(item.prefix),
+    suffix: string(item.suffix),
+    ...('start_offset' in item ? { start_offset: count(item.start_offset) } : {}),
+  }
+}
+
+const nodeLayouts: Read<NonNullable<SessionFile['node_layouts']>> = (value) =>
+  Object.fromEntries(
+    Object.entries(record(value)).map(([id, value]) => {
+      const position = record(value)
+      return [id, { x: number(position.x), y: number(position.y) }]
+    })
+  )
+
 const message: Read<ChatMessage> = (value) => {
   const item = record(value)
   return {
@@ -217,6 +236,8 @@ const message: Read<ChatMessage> = (value) => {
     accumulated_token_usage: count(item.accumulated_token_usage),
     inserted_at: time(item.inserted_at),
     fragments: list(fragment)(item.fragments).filter((item): item is Fragment => item !== null),
+    ...('anchor' in item ? { anchor: textAnchor(item.anchor) } : {}),
+    ...('merge_parent_ids' in item ? { merge_parent_ids: list(count)(item.merge_parent_ids) } : {}),
   }
 }
 
@@ -259,5 +280,6 @@ export const readSessionFile: Read<SessionFile> = (value) => {
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),
     messages: list(message)(item.messages),
+    ...('node_layouts' in item ? { node_layouts: nodeLayouts(item.node_layouts) } : {}),
   }
 }

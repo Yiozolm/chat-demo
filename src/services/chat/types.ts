@@ -34,12 +34,24 @@ type MessageBranch = {
   selectedChildId?: string
 }
 
+export type NodePosition = { x: number; y: number }
+
+export type TextAnchor = {
+  parentMessageId: string
+  quote: string
+  prefix: string
+  suffix: string
+  startOffset?: number
+}
+
 export type UserMessage = MessageBranch & {
   id: string
   role: 'user'
   content: string
   files: FileAttachment[]
   createdAt: number
+  anchor?: TextAnchor
+  mergeParentIds?: string[]
 }
 
 /** 思考块：thinking_delta 累积，签名随 signature_delta 到达；历史轮次的思考服务端会丢弃，不回传 */
@@ -116,6 +128,7 @@ export type Session = {
   messages: Message[]
   /** undefined 表示线性消息列表；null 表示空会话。 */
   rootMessageId?: string | null
+  nodeLayouts?: Record<string, NodePosition>
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */

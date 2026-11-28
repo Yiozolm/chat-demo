@@ -1,0 +1,57 @@
+.canvas,
+.empty {
+  flex: 1;
+  min-height: 0;
+  background: var(--dsw-alias-bg-base);
+}
+
+.empty {
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+.canvas :global(.react-flow) {
+  --xy-controls-button-background-color-default: var(--dsw-alias-bg-layer-2);
+  --xy-controls-button-background-color-hover-default: var(--dsw-alias-bg-layer-3);
+  --xy-controls-button-color-default: var(--dsw-alias-label-primary);
+  --xy-controls-button-color-hover-default: var(--dsw-alias-brand-text);
+  --xy-controls-button-border-color-default: var(--dsw-alias-border-l2);
+  --xy-controls-box-shadow-default: 0 2px 4px rgb(0 0 0 / 8%);
+  --xy-attribution-background-color-default: var(--dsw-alias-bg-base);
+}
+
+.canvas :global(.react-flow__attribution a) {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  & > button {
+    padding: 4px 9px;
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: 6px;
+    color: var(--dsw-alias-label-secondary);
+    background: var(--dsw-alias-bg-layer-2);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  & > button:hover:not(:disabled),
+  & > button[aria-pressed='true'] {
+    color: var(--dsw-alias-brand-text);
+    border-color: var(--dsw-alias-brand-primary);
+  }
+
+  & > button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+}

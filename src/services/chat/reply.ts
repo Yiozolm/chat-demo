@@ -6,12 +6,14 @@ import type {
   OutputBlockStart,
   TextBlockParam,
 } from '../api/types.js'
+import { getAncestorPath, normalizeSession } from './branches.js'
 import type {
   AssistantMessage,
   FileAttachment,
   Message,
   ReplyBlock,
   ReplyStatus,
+  Session,
   UserMessage,
 } from './types.js'
 
@@ -185,8 +187,7 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
     return false
   }
   return (
-    reply.status === 'stopped' ||
-    (reply.status === 'done' && reply.stopReason === 'max_tokens')
+    reply.status === 'stopped' || (reply.status === 'done' && reply.stopReason === 'max_tokens')
   )
 }
 
@@ -194,15 +195,18 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
  * 服务端模板提示不进入上下文。
  */
-const isUsableReply = (message: Message): message is AssistantMessage =>
-  message.role === 'assistant' &&
+export const isUsableReply = (message: Message | undefined): message is AssistantMessage =>
+  message?.role === 'assistant' &&
   (message.status === 'done' || message.status === 'stopped') &&
   message.stopReason !== 'refusal' &&
   !message.blocks.some((block) => block.type === 'text' && block.isTemplate) &&
-  getReplyText(message) !== ''
+  message.blocks.some((block) => block.type === 'text' && block.text.trim() !== '')
 
 /** 有文件时用内容块数组：先文件后文本，文件按 Files API 的 file_id 引用 */
-const toUserParam = ({ content, files }: UserMessage): MessageParam => {
+const toUserParam = ({ content, files, anchor }: UserMessage): MessageParam => {
+  if (anchor) {
+    content = `针对上文中的以下片段：\n> ${anchor.quote.trim().replace(/\n/g, '\n> ')}\n\n${content}`
+  }
   const blocks = toFileBlocks(files)
   return blocks.length === 0
     ? { role: 'user', content }
@@ -306,6 +310,60 @@ export const toRequestMessages = (
   prefix?: AssistantMessage,
   thinking = prefix?.thinking ?? false,
   latestReminder?: string
+): MessageParam[] =>
+  serializeRequest(getContextRounds(history), question, prefix, thinking, latestReminder)
+
+export const getMergedContextRounds = (original: Session, parentIds: string[]) => {
+  const session = normalizeSession(original)
+  return parentIds.map((id) => getContextRounds(getAncestorPath(session, id)))
+}
+
+const hasUserContent = (user: UserMessage) =>
+  Boolean(user.content || user.anchor || user.files.some((file) => file.serverId))
+
+export const toMergedRequestMessages = (
+  session: Session,
+  mergeParentIds: string[],
+  question: UserMessage,
+  prefix?: AssistantMessage,
+  thinking = prefix?.thinking ?? false,
+  latestReminder?: string
+): MessageParam[] => {
+  const paths = getMergedContextRounds(session, mergeParentIds)
+  const nonEmpty = paths.filter((rounds) => rounds.length > 0)
+  const first = nonEmpty[0] ?? []
+  let common = 0
+  for (const [user, reply] of first) {
+    if (
+      !nonEmpty.every(
+        (rounds) => rounds[common]?.[0].id === user.id && rounds[common]?.[1].id === reply.id
+      )
+    ) {
+      break
+    }
+    common += 1
+  }
+  const history = [
+    ...first.slice(0, common),
+    ...paths.flatMap((rounds, branch) =>
+      rounds
+        .slice(common)
+        .filter(([user]) => hasUserContent(user))
+        .map(([user, reply], index): [UserMessage, AssistantMessage] => [
+          index === 0 ? { ...user, content: `[支线 ${branch + 1}] ${user.content}` } : user,
+          reply,
+        ])
+    ),
+  ]
+  return serializeRequest(history, question, prefix, thinking, latestReminder)
+}
+
+const serializeRequest = (
+  rounds: [UserMessage, AssistantMessage][],
+  question: UserMessage,
+  prefix: AssistantMessage | undefined,
+  thinking: boolean,
+  latestReminder: string | undefined
 ): MessageParam[] => {
   const messages: MessageParam[] = []
   let previousReminder: string | undefined
@@ -316,9 +374,9 @@ export const toRequestMessages = (
       previousReminder = reminder
     }
   }
-  for (const [user, reply] of getContextRounds(history)) {
+  for (const [user, reply] of rounds) {
     // 历史提问没有文字、附件也都没有 serverId 时，提问为空，连同回答一起省略。
-    if (!user.content && toFileBlocks(user.files).length === 0) {
+    if (!hasUserContent(user)) {
       continue
     }
     appendReminder(reply.latestReminder)

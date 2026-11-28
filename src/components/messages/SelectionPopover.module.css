@@ -1,0 +1,87 @@
+.popover {
+  position: fixed;
+  z-index: 750;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  display: grid;
+  gap: 8px;
+  width: 340px;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: 0 4px 20px rgb(0 0 0 / 18%);
+  color: var(--dsw-alias-label-primary);
+}
+
+.preview {
+  overflow: hidden;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--dsw-alias-brand-primary);
+  font: var(--dsw-font-markdown-small);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.popover textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  resize: vertical;
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  font: inherit;
+}
+
+.popover textarea:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: -2px;
+}
+
+.actions,
+.sendActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sendActions {
+  justify-content: flex-end;
+}
+
+.content {
+  position: relative;
+}
+
+.anchorOverlay {
+  --anchor-wash: rgb(55 103 190 / 16%);
+  --anchor-line: #3767be;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+
+  :global(body[data-ds-dark-theme]) & {
+    --anchor-wash: rgb(140 180 255 / 22%);
+    --anchor-line: #a8c7ff;
+  }
+
+  & > span {
+    position: absolute;
+    box-sizing: border-box;
+    background-color: var(--anchor-wash);
+    border-bottom: 1px solid var(--anchor-line);
+  }
+}
+
+.anchorHover :global(.ds-markdown),
+.anchorHover :global(.ds-markdown) * {
+  cursor: pointer;
+}

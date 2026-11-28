@@ -12,7 +12,17 @@ import {
   useUploads,
 } from '../attachments.js'
 import { useSettings } from '../settings.js'
-import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
+import {
+  appendBranch,
+  getAncestorPath,
+  getMessageIndex,
+  getVisibleMessages,
+  normalizeSession,
+  scopeLegacyReplyIds,
+  selectNodePath,
+  selectVersion,
+} from './branches.js'
+import { reuseGraphTopology } from './graph.js'
 import * as db from './db.js'
 import {
   clearAllDrafts,
@@ -26,7 +36,10 @@ import {
   applyEvent,
   canContinueReply,
   getContextRounds,
+  getMergedContextRounds,
+  isUsableReply,
   settleReply,
+  toMergedRequestMessages,
   toRequestMessages,
 } from './reply.js'
 import {
@@ -34,8 +47,10 @@ import {
   type AssistantMessage,
   type FileAttachment,
   type Message,
+  type NodePosition,
   type Session,
   type SessionSummary,
+  type TextAnchor,
   type UserMessage,
 } from './types.js'
 
@@ -64,9 +79,9 @@ const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
 }
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
-const titleRequests = new Set<AbortController>()
+const titleRequests = new Map<AbortController, string>()
 
-type ChatState = {
+export type ChatState = {
   ready: boolean
   initError: boolean
   /** 历史导入或全部删除期间锁定交互，提交成功前仍展示原有记录。 */
@@ -78,8 +93,8 @@ type ChatState = {
   sessionSaveErrors: Record<string, boolean>
   /** null 表示新对话（欢迎页） */
   activeId: string | null
-  /** 正在生成回复的会话 */
-  streaming: Record<string, AbortController>
+  /** 正在生成的回复，以回复消息 ID 为键。 */
+  streaming: Record<string, { sessionId: string; controller: AbortController }>
 }
 
 export const useChatStore = create<ChatState>(() => ({
@@ -104,9 +119,21 @@ const getSession = (id: string) => {
   return Object.hasOwn(cache, id) ? cache[id] : undefined
 }
 
-const getStreamController = (id: string) => {
-  const streams = get().streaming
-  return Object.hasOwn(streams, id) ? streams[id] : undefined
+export const isReplyStreaming = (state: ChatState, replyId: string | null | undefined) =>
+  replyId != null && Object.hasOwn(state.streaming, replyId)
+
+export const isSessionStreaming = (state: ChatState, sessionId: string | null | undefined) =>
+  sessionId != null &&
+  Object.values(state.streaming).some((stream) => stream.sessionId === sessionId)
+
+export const getVisibleStreamingReplyId = (state: ChatState, session: Session | undefined) => {
+  if (!session || !isSessionStreaming(state, session.id)) {
+    return null
+  }
+  const tail = getVisibleMessages(session).at(-1)
+  return tail?.role === 'assistant' && state.streaming[tail.id]?.sessionId === session.id
+    ? tail.id
+    : null
 }
 
 const sameSummary = (a: SessionSummary, b: SessionSummary) =>
@@ -118,7 +145,7 @@ const unsavedSessions = new Set<string>()
 const pendingFiles = new Map<string, db.StoredFile[]>()
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
-const streamFlushes = new Map<string, () => void>()
+const streamFlushes = new Map<string, { sessionId: string; flush: () => void }>()
 let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
@@ -136,7 +163,7 @@ const trimSessionCache = () => {
     .filter(
       (id) =>
         id !== state.activeId &&
-        !Object.hasOwn(state.streaming, id) &&
+        !isSessionStreaming(state, id) &&
         !unsavedSessions.has(id) &&
         !deletingSessions.has(id)
     )
@@ -160,7 +187,13 @@ const updateSession = (id: string, update: (session: Session) => Session) =>
     if (!previous) {
       return state
     }
-    const session = update(previous)
+    const next = update(previous)
+    const session =
+      next.messages === previous.messages &&
+      next.rootMessageId === previous.rootMessageId &&
+      next.nodeLayouts === previous.nodeLayouts
+        ? reuseGraphTopology(previous, next)
+        : next
     if (session === previous) {
       return state
     }
@@ -177,14 +210,16 @@ const updateSession = (id: string, update: (session: Session) => Session) =>
   })
 
 const updateReply = (sessionId: string, reply: AssistantMessage) =>
-  updateSession(sessionId, (session) => ({
-    ...session,
-    messages: session.messages.map((message) =>
-      message.id === reply.id
-        ? { ...reply, parentId: message.parentId, selectedChildId: message.selectedChildId }
-        : message
-    ),
-  }))
+  updateSession(sessionId, (session) =>
+    reuseGraphTopology(session, {
+      ...session,
+      messages: session.messages.map((message) =>
+        message.id === reply.id
+          ? { ...reply, parentId: message.parentId, selectedChildId: message.selectedChildId }
+          : message
+      ),
+    })
+  )
 
 const persist = (sessionId: string) => {
   const session = getSession(sessionId)
@@ -237,15 +272,12 @@ export const bindChatPersistence = () => {
     if (get().importingHistory) {
       return
     }
-    for (const [id, flush] of streamFlushes) {
+    const dirty = new Set(unsavedSessions)
+    for (const { sessionId, flush } of streamFlushes.values()) {
       flush()
-      persist(id)
+      dirty.add(sessionId)
     }
-    for (const id of unsavedSessions) {
-      if (!streamFlushes.has(id)) {
-        persist(id)
-      }
-    }
+    dirty.forEach(persist)
   }
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
@@ -350,7 +382,7 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       if (!stored) {
         throw new Error(`Session ${id} is missing from local storage`)
       }
-      const settled = settleInterrupted(normalizeSession(stored))
+      const settled = settleInterrupted(scopeLegacyReplyIds(normalizeSession(stored)))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
       const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
       touchSession(id)
@@ -379,7 +411,7 @@ const waitForIdle = (sessionId?: string) =>
     const isIdle = (state: ChatState) =>
       sessionId === undefined
         ? Object.keys(state.streaming).length === 0
-        : !Object.hasOwn(state.streaming, sessionId)
+        : !isSessionStreaming(state, sessionId)
     if (isIdle(get())) {
       resolve()
       return
@@ -402,7 +434,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
   }
   set({ importingHistory: true })
   try {
-    for (const controller of Object.values(get().streaming)) {
+    for (const { controller } of Object.values(get().streaming)) {
       controller.abort()
     }
     // 已开始的单条删除先同步到内存，避免本次替换失败后列表残留已被删除的记录。
@@ -467,9 +499,10 @@ export const renameSession = (id: string, title: string) => {
   if (get().importingHistory || deletingSessions.has(id)) {
     return
   }
-  const controller = getStreamController(id)
-  if (controller) {
-    titleRequests.delete(controller)
+  for (const [controller, sessionId] of titleRequests) {
+    if (sessionId === id) {
+      titleRequests.delete(controller)
+    }
   }
   if (getSession(id)) {
     updateSession(id, (session) => ({ ...session, title }))
@@ -501,7 +534,11 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   const epoch = historyEpoch
   deletingSessions.add(id)
   try {
-    getStreamController(id)?.abort()
+    for (const { sessionId, controller } of Object.values(get().streaming)) {
+      if (sessionId === id) {
+        controller.abort()
+      }
+    }
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
     if (epoch !== historyEpoch) {
@@ -546,7 +583,29 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   }
 }
 
-export const stopReply = (sessionId: string) => getStreamController(sessionId)?.abort()
+export const stopReplyById = (replyId: string) => {
+  const state = get()
+  if (isReplyStreaming(state, replyId)) {
+    state.streaming[replyId].controller.abort()
+  }
+}
+
+export const stopReply = (sessionId: string) => {
+  const state = get()
+  const session = getSession(sessionId)
+  const visible =
+    session &&
+    getVisibleMessages(session).findLast(
+      (message) => state.streaming[message.id]?.sessionId === sessionId
+    )
+  if (visible) {
+    stopReplyById(visible.id)
+  } else {
+    Object.values(state.streaming)
+      .find((stream) => stream.sessionId === sessionId)
+      ?.controller.abort()
+  }
+}
 
 /**
  * 提交指定会话的最新草稿；null 表示新建会话。
@@ -565,7 +624,9 @@ export const sendMessage = (targetSessionId: string | null) => {
   let sessionId = targetSessionId
   if (
     sessionId !== null &&
-    (deletingSessions.has(sessionId) || getStreamController(sessionId) || !getSession(sessionId))
+    (deletingSessions.has(sessionId) ||
+      !getSession(sessionId) ||
+      getVisibleStreamingReplyId(get(), getSession(sessionId)) !== null)
   ) {
     return false
   }
@@ -624,26 +685,159 @@ export const sendMessage = (targetSessionId: string | null) => {
   return true
 }
 
-/** 重新生成当前路径上的回答：在原问题下新增版本，不覆盖旧回答和后续对话。 */
+const spawnQuestion = (
+  session: Session,
+  parentId: string,
+  content: string,
+  switchToBranch: boolean,
+  extras: Pick<UserMessage, 'anchor' | 'mergeParentIds'>
+) => {
+  const question: UserMessage = {
+    ...extras,
+    id: createId(),
+    role: 'user',
+    content,
+    files: [],
+    createdAt: Date.now(),
+  }
+  const reply = createReply()
+  const history = getAncestorPath(session, parentId)
+  updateSession(session.id, (current) => {
+    const next = appendBranch(current, parentId, [question, reply], { select: switchToBranch })
+    return {
+      ...(switchToBranch ? selectNodePath(next, question.id) : next),
+      updatedAt: question.createdAt,
+    }
+  })
+  persist(session.id)
+  void streamReply(session.id, reply, {
+    history,
+    question,
+    mergeParentIds: question.mergeParentIds,
+  })
+  return question.id
+}
+
+export const sendBranchQuestion = (
+  sessionId: string,
+  parentAssistantId: string,
+  content: string,
+  options?: { anchor?: TextAnchor; switchToBranch?: boolean }
+): string | null => {
+  const session = getSession(sessionId)
+  const text = content.trim()
+  if (
+    !session ||
+    !text ||
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    getMessageIndex(session).get(parentAssistantId)?.role !== 'assistant'
+  ) {
+    return null
+  }
+  return spawnQuestion(session, parentAssistantId, text, options?.switchToBranch ?? false, {
+    anchor: options?.anchor,
+  })
+}
+
+export const sendMergedQuestion = (
+  sessionId: string,
+  parentAssistantIds: string[],
+  content: string,
+  options?: { switchToBranch?: boolean }
+): string | null => {
+  const session = getSession(sessionId)
+  const text = content.trim()
+  if (!session || !text || get().importingHistory || deletingSessions.has(sessionId)) {
+    return null
+  }
+  const messages = getMessageIndex(session)
+  const validParentIds = [...new Set(parentAssistantIds)].filter(
+    (id) => isUsableReply(messages.get(id)) && !isReplyStreaming(get(), id)
+  )
+  if (validParentIds.length < 2) {
+    return null
+  }
+  return spawnQuestion(session, validParentIds[0], text, options?.switchToBranch ?? true, {
+    mergeParentIds: validParentIds,
+  })
+}
+
+export const selectConversationNode = (sessionId: string, messageId: string): void => {
+  if (!get().importingHistory && !deletingSessions.has(sessionId)) {
+    updateSession(sessionId, (session) => selectNodePath(session, messageId))
+    persist(sessionId)
+  }
+}
+
+export const updateNodeLayout = (
+  sessionId: string,
+  questionId: string,
+  position: NodePosition
+): void => {
+  if (
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    !Number.isFinite(position.x) ||
+    !Number.isFinite(position.y)
+  ) {
+    return
+  }
+  const session = getSession(sessionId)
+  const previous = session?.nodeLayouts?.[questionId]
+  if (
+    !session ||
+    getMessageIndex(session).get(questionId)?.role !== 'user' ||
+    (previous?.x === position.x && previous.y === position.y)
+  ) {
+    return
+  }
+  updateSession(sessionId, (current) => ({
+    ...current,
+    nodeLayouts: { ...current.nodeLayouts, [questionId]: { ...position } },
+  }))
+  persist(sessionId)
+}
+
+export const resetNodeLayouts = (sessionId: string): void => {
+  if (
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    !getSession(sessionId)?.nodeLayouts
+  ) {
+    return
+  }
+  updateSession(sessionId, (current) => ({ ...current, nodeLayouts: undefined }))
+  persist(sessionId)
+}
+
+/** 在原问题下新增回答版本。后台节点重试时保留正在阅读的分支。 */
 export const regenerateReply = (sessionId: string, messageId?: string) => {
   if (get().importingHistory || deletingSessions.has(sessionId)) {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session) {
     return
   }
-  const path = getVisibleMessages(session)
-  const index =
-    messageId === undefined ? path.length - 1 : path.findIndex((m) => m.id === messageId)
-  const question = path[index - 1]
-  if (question?.role !== 'user' || path[index]?.role !== 'assistant') {
+  const visible = getVisibleMessages(session)
+  const path = messageId === undefined ? visible : getAncestorPath(session, messageId)
+  const question = path.at(-2)
+  const previous = path.at(-1)
+  if (
+    question?.role !== 'user' ||
+    previous?.role !== 'assistant' ||
+    isReplyStreaming(get(), previous.id)
+  ) {
     return
   }
-  const history = path.slice(0, index - 1)
+  const history = path.slice(0, -2)
   const reply = createReply()
+  const select = visible.some((message) => message.id === previous.id)
   updateSession(sessionId, (s) => ({
-    ...appendBranch(s, question.id, [reply]),
+    ...appendBranch(s, question.id, [reply], {
+      select: select || question.selectedChildId === previous.id,
+    }),
     updatedAt: Date.now(),
   }))
   persist(sessionId)
@@ -656,14 +850,21 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     return false
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session) {
     return false
   }
-  const path = getVisibleMessages(session)
-  const index = path.findIndex((message) => message.id === messageId)
-  const previous = path[index]
+  const path = getAncestorPath(session, messageId)
+  const previous = path.at(-1)
   const text = content.trim()
   if (previous?.role !== 'user' || (!text && previous.files.length === 0)) {
+    return false
+  }
+  const nextReply =
+    previous.selectedChildId ??
+    session.messages.findLast(
+      (message) => message.role === 'assistant' && message.parentId === messageId
+    )?.id
+  if (isReplyStreaming(get(), nextReply)) {
     return false
   }
   const question: UserMessage = {
@@ -672,22 +873,22 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     content: text,
     files: previous.files,
     createdAt: Date.now(),
+    anchor: previous.anchor,
+    mergeParentIds: previous.mergeParentIds,
   }
   const reply = createReply()
+  const select = getVisibleMessages(session).some((message) => message.id === messageId)
   updateSession(sessionId, (s) => ({
-    ...appendBranch(s, path[index - 1]?.id ?? null, [question, reply]),
+    ...appendBranch(s, path.at(-2)?.id ?? null, [question, reply], { select }),
     updatedAt: Date.now(),
   }))
   persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, index), question })
+  void streamReply(sessionId, reply, { history: path.slice(0, -1), question })
   return true
 }
 
 export const selectMessageVersion = (sessionId: string, messageId: string) => {
   if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
-  }
-  if (getStreamController(sessionId)) {
     return
   }
   updateSession(sessionId, (session) => selectVersion(session, messageId))
@@ -700,18 +901,13 @@ export const continueReply = (sessionId: string, messageId: string) => {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || isReplyStreaming(get(), messageId)) {
     return
   }
-  const path = getVisibleMessages(session)
+  const path = getAncestorPath(session, messageId)
   const question = path.at(-2)
   const previous = path.at(-1)
-  if (
-    question?.role !== 'user' ||
-    previous?.role !== 'assistant' ||
-    previous.id !== messageId ||
-    !canContinueReply(previous)
-  ) {
+  if (question?.role !== 'user' || previous?.role !== 'assistant' || !canContinueReply(previous)) {
     return
   }
   const { thinking, search } = useSettings.getState()
@@ -738,13 +934,12 @@ export const retryUpload = (sessionId: string, messageId: string) => {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || isReplyStreaming(get(), messageId)) {
     return
   }
-  const path = getVisibleMessages(session)
-  const index = path.findIndex((message) => message.id === messageId)
-  const question = path[index - 1]
-  const previous = path[index]
+  const path = getAncestorPath(session, messageId)
+  const question = path.at(-2)
+  const previous = path.at(-1)
   if (
     question?.role !== 'user' ||
     previous?.role !== 'assistant' ||
@@ -755,35 +950,53 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   const reply: AssistantMessage = { ...previous, status: 'pending', error: undefined }
   updateReply(sessionId, reply)
   persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
+  void streamReply(sessionId, reply, { history: path.slice(0, -2), question })
 }
 
-type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
+type Request = {
+  history: Message[]
+  question: UserMessage
+  prefix?: AssistantMessage
+  mergeParentIds?: string[]
+  mergeSession?: Session
+}
+
+const getRequestRounds = (request: Request) =>
+  request.mergeSession && request.mergeParentIds
+    ? getMergedContextRounds(request.mergeSession, request.mergeParentIds).flat()
+    : getContextRounds(request.history)
 
 /**
  * 将 serverId 写回所有引用同一附件的消息。传入 null 会清除超限旧图的 ID，触发补传。
  * 尺寸标记随有效 ID 保存，因为本地保留的是原图，刷新后可以直接复用已检查的上传副本。
  */
-const saveServerIds = (sessionId: string, serverIds: ReadonlyMap<string, string | null>) => {
+const saveServerIds = (
+  sessionId: string,
+  serverIds: ReadonlyMap<string, string | null>,
+  checkedIds?: ReadonlyMap<string, string | null>
+) => {
   if (serverIds.size === 0) {
     return
   }
-  updateSession(sessionId, (session) => ({
-    ...session,
-    messages: session.messages.map((message) =>
-      message.role === 'user' && message.files.some((file) => serverIds.has(file.id))
-        ? {
-            ...message,
-            files: message.files.map((file) => {
-              const serverId = serverIds.get(file.id)
-              return serverId === undefined
-                ? file
-                : { ...file, serverId, imageSizeChecked: file.isImage && serverId !== null }
-            }),
-          }
-        : message
-    ),
-  }))
+  updateSession(sessionId, (session) =>
+    reuseGraphTopology(session, {
+      ...session,
+      messages: session.messages.map((message) =>
+        message.role === 'user' && message.files.some((file) => serverIds.has(file.id))
+          ? {
+              ...message,
+              files: message.files.map((file) => {
+                const serverId = serverIds.get(file.id)
+                return serverId === undefined ||
+                  (checkedIds && checkedIds.get(file.id) !== file.serverId)
+                  ? file
+                  : { ...file, serverId, imageSizeChecked: file.isImage && serverId !== null }
+              }),
+            }
+          : message
+      ),
+    })
+  )
   persist(sessionId)
 }
 
@@ -812,13 +1025,19 @@ const refreshRequest = (sessionId: string, request: Request): Request => {
   if (!session) {
     return request
   }
-  const byId = new Map(session.messages.map((message) => [message.id, message]))
+  const byId = getMessageIndex(session)
   const pick = <T extends Message>(message: T): T =>
     (byId.get(message.id) as T | undefined) ?? message
+  // Preserve the ancestor replies captured at send time, including when a parent is still streaming.
+  const refresh = (message: Message) => (message.role === 'user' ? pick(message) : message)
   return {
-    history: request.history.map(pick),
+    ...request,
+    history: request.history.map(refresh),
     question: pick(request.question),
-    prefix: request.prefix,
+    mergeSession: request.mergeSession && {
+      ...request.mergeSession,
+      messages: request.mergeSession.messages.map(refresh),
+    },
   }
 }
 
@@ -842,11 +1061,12 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // 旧图片超限时先清除 ID，交给下方已有的附件补传流程。
   const files = [
     ...request.question.files,
-    ...getContextRounds(request.history).flatMap(([user]) => user.files),
+    ...getRequestRounds(request).flatMap(([user]) => user.files),
   ]
+  const checkedIds = new Map(files.map((file) => [file.id, file.serverId]))
   const checked = await Promise.race([checkImageFileIds(files, signal), aborted])
   if (checked.size > 0) {
-    saveServerIds(sessionId, checked)
+    saveServerIds(sessionId, checked, checkedIds)
     request = refreshRequest(sessionId, request)
   }
   const uploads = Promise.allSettled(
@@ -869,7 +1089,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 
   const pending = new Map<string, FileAttachment>()
-  for (const [user] of getContextRounds(request.history).reverse()) {
+  for (const [user] of getRequestRounds(request).reverse()) {
     for (const file of user.files) {
       if (!file.serverId && !serverIds.has(file.id) && !pending.has(file.id)) {
         pending.set(file.id, file)
@@ -880,7 +1100,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
     throwIfAborted(signal)
     try {
       const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
-      if (serverId) {
+      if (serverId && epoch === historyEpoch) {
         serverIds.set(file.id, serverId)
         saveServerIds(sessionId, new Map([[file.id, serverId]]))
       }
@@ -890,14 +1110,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 
   // 用补齐后的会话重新取历史与提问，保证请求里都是 serverId
-  const session = getSession(sessionId)
-  const resolve = <T extends Message>(message: T): T =>
-    (session?.messages.find((m) => m.id === message.id) as T | undefined) ?? message
-  return {
-    history: request.history.map(resolve),
-    question: resolve(request.question),
-    prefix: request.prefix,
-  }
+  return refreshRequest(sessionId, request)
 }
 
 /** 本次请求实际会用到的服务端 file_id */
@@ -911,7 +1124,7 @@ const collectServerFileIds = (request: Request): Set<string> => {
     }
   }
   add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
+  for (const [user] of getRequestRounds(request)) {
     add(user.files)
   }
   return ids
@@ -927,11 +1140,8 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
     return false
   }
   const mentioned = extractFileIds(error.message)
-  // 重试时原始快照里还是上一轮已被清掉的 serverId，先换成会话里的最新消息
-  const targets =
-    mentioned.length > 0
-      ? new Set(mentioned)
-      : collectServerFileIds(refreshRequest(sessionId, request))
+  // 没点名时只重置失败请求实际发送的 ID，保留其他流刚补传的文件。
+  const targets = mentioned.length > 0 ? new Set(mentioned) : collectServerFileIds(request)
   const session = getSession(sessionId)
   if (targets.size === 0 || !session) {
     return false
@@ -953,9 +1163,11 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
     return changed ? { ...message, files } : message
   })
   if (localIds.length === 0) {
-    return false
+    const sent = collectServerFileIds(request)
+    const current = collectServerFileIds(refreshRequest(sessionId, request))
+    return [...targets].some((id) => sent.has(id) && !current.has(id))
   }
-  updateSession(sessionId, (current) => ({ ...current, messages }))
+  updateSession(sessionId, (current) => reuseGraphTopology(current, { ...current, messages }))
   // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
   localIds.forEach(cancelUpload)
   persist(sessionId)
@@ -986,10 +1198,15 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
-  if (!getSession(sessionId)?.title) {
-    titleRequests.add(controller)
+  const session = getSession(sessionId)
+  const mergeParentIds = request.mergeParentIds ?? request.question.mergeParentIds
+  request = { ...request, mergeParentIds, mergeSession: mergeParentIds ? session : undefined }
+  if (!session?.title) {
+    titleRequests.set(controller, sessionId)
   }
-  set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
+  set((state) => ({
+    streaming: { ...state.streaming, [initial.id]: { sessionId, controller } },
+  }))
   let reply = initial
   let frame = 0
   const flush = () => {
@@ -997,15 +1214,18 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     frame = 0
     updateReply(sessionId, reply)
   }
-  streamFlushes.set(sessionId, flush)
+  streamFlushes.set(initial.id, { sessionId, flush })
 
   try {
     for (let attempt = 0; ; attempt += 1) {
       /** 附件补齐前出错属于上传失败，请求还没有发出 */
       let preparing = true
       let receivedContent = false
+      let sentRequest = request
       try {
         const prepared = await prepareFiles(sessionId, request, controller.signal)
+        throwIfAborted(controller.signal)
+        sentRequest = prepared
         preparing = false
         // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
         const latestReminder = prepared.prefix
@@ -1014,13 +1234,23 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        const messages = toRequestMessages(
-          prepared.history,
-          prepared.question,
-          prepared.prefix,
-          initial.thinking ?? false,
-          latestReminder
-        )
+        const messages =
+          prepared.mergeSession && prepared.mergeParentIds
+            ? toMergedRequestMessages(
+                prepared.mergeSession,
+                prepared.mergeParentIds,
+                prepared.question,
+                prepared.prefix,
+                initial.thinking ?? false,
+                latestReminder
+              )
+            : toRequestMessages(
+                prepared.history,
+                prepared.question,
+                prepared.prefix,
+                initial.thinking ?? false,
+                latestReminder
+              )
         const events = streamMessage(
           useSettings.getState().apiKey ?? '',
           {
@@ -1056,7 +1286,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             frame ||= requestAnimationFrame(flush)
           }
         }
-        reply = settleReply(reply, 'done', Date.now())
+        reply = settleReply(reply, controller.signal.aborted ? 'stopped' : 'done', Date.now())
         break
       } catch (error) {
         if (controller.signal.aborted) {
@@ -1076,7 +1306,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         if (
           attempt < FILE_RETRY_LIMIT &&
           !receivedContent &&
-          reuploadInvalidatedFiles(sessionId, request, error)
+          reuploadInvalidatedFiles(sessionId, sentRequest, error)
         ) {
           await waitForRetry(attempt, controller.signal)
           if (controller.signal.aborted) {
@@ -1106,14 +1336,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     }
   } finally {
     titleRequests.delete(controller)
-    streamFlushes.delete(sessionId)
+    streamFlushes.delete(initial.id)
     cancelAnimationFrame(frame)
     updateReply(sessionId, reply)
+    persist(sessionId)
     set((state) => ({
       streaming: Object.fromEntries(
-        Object.entries(state.streaming).filter(([id]) => id !== sessionId)
+        Object.entries(state.streaming).filter(([id]) => id !== initial.id)
       ),
     }))
-    persist(sessionId)
   }
 }

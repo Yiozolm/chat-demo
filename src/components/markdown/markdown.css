@@ -378,3 +378,13 @@
   color: var(--dsw-alias-label-secondary);
   font-size: 14px;
 }
+::highlight(chat-text-anchor) {
+  background-color: #dbe8ff;
+  text-decoration: underline #3767be;
+  text-underline-offset: 2px;
+}
+
+body[data-ds-dark-theme] ::highlight(chat-text-anchor) {
+  background-color: #344b77;
+  text-decoration-color: #a8c7ff;
+}

@@ -1,14 +1,17 @@
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo, useLayoutEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { useIsMobile } from '../../app/viewport.js'
-import { IconEditOutline16 } from '../base/icons.js'
+import { IconEditOutline16, IconLinkOutline14 } from '../base/icons.js'
 import { getFileViewType, isImage } from '../../services/attachments.js'
-import { editMessage, retryUpload } from '../../services/chat/store.js'
+import { editMessage, retryUpload, useChatStore } from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { UserMessage as UserMessageType } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
+import { navigateToMessage } from '../graph/graphPanelState.js'
+import { getSourceQuestionSnippet } from '../graph/graphPreview.js'
 import { ensureApiKey } from '../settings/settingsDialogState.js'
 import {
   BranchSwitcher,
@@ -45,6 +48,14 @@ export const UserMessage = memo(function UserMessage({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const isMobile = useIsMobile()
   const canSend = !busy && (draft.trim() !== '' || message.files.length > 0)
+  const { anchor, mergeParentIds } = message
+  const sourceQuestions = useChatStore(
+    useShallow(
+      (state) =>
+        mergeParentIds?.map((id) => getSourceQuestionSnippet(state.sessionCache[sessionId], id)) ??
+        []
+    )
+  )
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current
@@ -62,7 +73,7 @@ export const UserMessage = memo(function UserMessage({
   }
 
   return (
-    <div className={clsx(styles.container, isFirst && styles.isFirst)}>
+    <div className={clsx(styles.container, isFirst && styles.isFirst)} data-message-id={message.id}>
       {message.files.length > 0 ? (
         <div
           className={clsx(
@@ -78,6 +89,39 @@ export const UserMessage = memo(function UserMessage({
               onRetry={retryUploadId ? () => retryUpload(sessionId, retryUploadId) : null}
             />
           ))}
+        </div>
+      ) : null}
+      {anchor ? (
+        <button
+          type="button"
+          className={styles.quote}
+          title={anchor.quote}
+          onClick={() => navigateToMessage(sessionId, anchor.parentMessageId)}
+        >
+          <span className={styles.quoteLabel}>
+            <IconLinkOutline14 />
+            {t('jumpToQuotedReply')}
+          </span>
+          <span className={styles.excerpt}>{anchor.quote}</span>
+        </button>
+      ) : null}
+      {mergeParentIds && mergeParentIds.length >= 2 ? (
+        <div className={styles.mergeSources}>
+          <span>{t('mergeSources', { count: mergeParentIds.length })}</span>
+          {mergeParentIds.map((id, index) => {
+            const question = sourceQuestions[index] || t('graphQuestionFallback')
+            return (
+              <button
+                key={id}
+                type="button"
+                className={styles.sourceChip}
+                title={t('graphJump', { question })}
+                onClick={() => navigateToMessage(sessionId, id)}
+              >
+                {question}
+              </button>
+            )
+          })}
         </div>
       ) : null}
       {editing ? (
@@ -129,7 +173,7 @@ export const UserMessage = memo(function UserMessage({
                 }}
               />
             </div>
-            <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
+            <BranchSwitcher versions={versions} disabled={false} onSelect={onSelectVersion} />
           </div>
         </>
       )}

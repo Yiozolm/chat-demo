@@ -35,12 +35,37 @@ const toFile = (file: FileEntry): FileAttachment => ({
   mimeType: '',
 })
 
-const toUser = (message: ChatMessage): UserMessage => ({
+const toUser = (
+  message: ChatMessage,
+  parent: Message | undefined,
+  byId: Map<number, Message>
+): UserMessage => ({
   id: String(message.id),
   role: 'user',
   createdAt: time(message.inserted_at),
   content: message.fragments.map((item) => (item.type === 'REQUEST' ? item.content : '')).join(''),
   files: message.fragments.flatMap((item) => (item.type === 'FILE' ? item.files.map(toFile) : [])),
+  ...(message.anchor && parent?.role === 'assistant'
+    ? {
+        anchor: {
+          parentMessageId: parent.id,
+          quote: message.anchor.quote,
+          prefix: message.anchor.prefix,
+          suffix: message.anchor.suffix,
+          ...(message.anchor.start_offset === undefined
+            ? {}
+            : { startOffset: message.anchor.start_offset }),
+        },
+      }
+    : {}),
+  ...(message.merge_parent_ids
+    ? {
+        mergeParentIds: message.merge_parent_ids.map((id) => {
+          const source = byId.get(id)
+          return source?.role === 'assistant' ? source.id : fail('backupInvalidBranches')
+        }),
+      }
+    : {}),
 })
 
 /** 归档不带原调用 ID，以消息和片段位置生成稳定 ID，调用与结果共用。 */
@@ -248,7 +273,7 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
     ) {
       fail('backupInvalidBranches')
     }
-    const local = message.role === 'USER' ? toUser(message) : toAssistant(message)
+    const local = message.role === 'USER' ? toUser(message, parent, byId) : toAssistant(message)
     local.parentId = parent ? parent.id : null
     if (parent) {
       parent.selectedChildId = local.id
@@ -272,13 +297,26 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
 
 /** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的图片。 */
 export const toLocalSession = (file: SessionFile): LocalSession => {
+  const tree = buildTree(file)
+  const layouts = file.node_layouts
   const session: Session = {
     id: file.id,
     // 空标题按「新对话」显示，导出时还原为 null。
     title: file.title ?? '',
     createdAt: time(file.inserted_at),
     updatedAt: time(file.updated_at),
-    ...buildTree(file),
+    ...tree,
+    ...(layouts
+      ? {
+          nodeLayouts: Object.fromEntries(
+            tree.messages.flatMap((message) =>
+              message.role === 'user' && Object.hasOwn(layouts, message.id)
+                ? [[message.id, layouts[message.id]] as const]
+                : []
+            )
+          ),
+        }
+      : {}),
   }
   const images = new Map<string, string>()
   for (const message of file.messages) {
