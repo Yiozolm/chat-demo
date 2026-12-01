@@ -9,3 +9,6 @@ build/
 .env.*
 !.env.example
 tmp/
+release/
+src-tauri/target/
+src-tauri/gen/
