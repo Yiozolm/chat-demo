@@ -263,6 +263,15 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
     const reply = message.role === 'assistant' ? message : firstReply.get(message.id)
     const anchor = message.role === 'user' ? message.anchor : undefined
     const parents = message.role === 'user' ? mergeParents(message, byId) : undefined
+    const summary =
+      message.role === 'assistant' && message.graphSummary?.reply.trim()
+        ? {
+            ...(message.graphSummary.question?.trim()
+              ? { question: message.graphSummary.question.trim() }
+              : {}),
+            reply: message.graphSummary.reply.trim(),
+          }
+        : undefined
     return {
       ...tree,
       role: message.role === 'user' ? 'USER' : 'ASSISTANT',
@@ -286,6 +295,7 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
       ...(parents
         ? { merge_parent_ids: parents.map((id) => ids.get(id) ?? fail('backupInvalidBranches')) }
         : {}),
+      ...(summary ? { graph_summary: summary } : {}),
     }
   })
   const current = getVisibleMessages(session).at(-1)

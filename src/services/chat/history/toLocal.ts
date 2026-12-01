@@ -237,6 +237,8 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
   const id = String(message.id)
   const blocks = toBlocks(message.fragments, id)
   const refused = message.status === 'CONTENT_FILTER'
+  const summaryReply = message.graph_summary?.reply.trim()
+  const summaryQuestion = message.graph_summary?.question?.trim()
   return {
     id,
     role: 'assistant',
@@ -253,6 +255,14 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
           (block) => block.type !== 'thinking' && (block.type !== 'text' || block.isTemplate)
         )
       : blocks,
+    ...(!refused && summaryReply
+      ? {
+          graphSummary: {
+            ...(summaryQuestion ? { question: summaryQuestion } : {}),
+            reply: summaryReply,
+          },
+        }
+      : {}),
   }
 }
 

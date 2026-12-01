@@ -85,6 +85,14 @@ export type ReplyBlock = ThinkingPart | TextPart | ServerToolBlock
  */
 export type ReplyStatus = 'pending' | 'streaming' | 'done' | 'stopped' | 'error'
 
+/** 对话图谱节点展示用的问答精简摘要（独立后台提炼，不进入对话上下文）。 */
+export type ReplyGraphSummary = {
+  /** 精炼后的提问主题（原提问较短时缺省） */
+  question?: string
+  /** 回复的核心结论摘要（1–2 句） */
+  reply: string
+}
+
 export type AssistantMessage = MessageBranch & {
   id: string
   role: 'assistant'
@@ -102,6 +110,8 @@ export type AssistantMessage = MessageBranch & {
   status: ReplyStatus
   /** 可识别的内容块按接收顺序排列；续写产生的块追加在已有块之后 */
   blocks: ReplyBlock[]
+  /** 对话图谱节点展示用的精简摘要；与正文独立，不参与多轮上下文。 */
+  graphSummary?: ReplyGraphSummary
   stopReason?: StopReason
   stopDetails?: StopDetails
   /** 最近一次请求的用量，续写后更新 */

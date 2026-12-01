@@ -1,6 +1,7 @@
 import { BackupError, fail } from './errors.js'
 import {
   EXPORT_FORMAT_VERSION,
+  type ArchiveGraphSummary,
   type ArchiveTextAnchor,
   type ChatMessage,
   type FileEntry,
@@ -208,6 +209,14 @@ const textAnchor: Read<ArchiveTextAnchor> = (value) => {
   }
 }
 
+const graphSummary: Read<ArchiveGraphSummary> = (value) => {
+  const item = record(value)
+  return {
+    ...('question' in item ? { question: string(item.question) } : {}),
+    reply: string(item.reply),
+  }
+}
+
 const nodeLayouts: Read<NonNullable<SessionFile['node_layouts']>> = (value) =>
   Object.fromEntries(
     Object.entries(record(value)).map(([id, value]) => {
@@ -238,6 +247,7 @@ const message: Read<ChatMessage> = (value) => {
     fragments: list(fragment)(item.fragments).filter((item): item is Fragment => item !== null),
     ...('anchor' in item ? { anchor: textAnchor(item.anchor) } : {}),
     ...('merge_parent_ids' in item ? { merge_parent_ids: list(count)(item.merge_parent_ids) } : {}),
+    ...('graph_summary' in item ? { graph_summary: graphSummary(item.graph_summary) } : {}),
   }
 }
 

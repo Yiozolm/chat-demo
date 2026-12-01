@@ -17,8 +17,24 @@ import {
   GRAPH_NODE_HEIGHT,
   GRAPH_NODE_WIDTH,
 } from '../../services/chat/graph.js'
-import { resetNodeLayouts, updateNodeLayout, useChatStore } from '../../services/chat/store.js'
-import { activateGraphNode, toggleMergeMode, useGraphPanel } from './graphPanelState.js'
+import {
+  getMissingSummaryReplyIds,
+  resetNodeLayouts,
+  stopSessionSummaries,
+  summarizeSession,
+  updateNodeLayout,
+  useChatStore,
+} from '../../services/chat/store.js'
+import { showToast } from '../base/toastState.js'
+import { ensureApiKey } from '../settings/settingsDialogState.js'
+import {
+  activateGraphNode,
+  setSummaryMode,
+  toggleMergeMode,
+  toggleSummaryMode,
+  useGraphPanel,
+} from './graphPanelState.js'
+import { describeSummaryError } from './graphPreview.js'
 import { QANodeCard, type QANode } from './QANodeCard.js'
 import '@xyflow/react/dist/style.css'
 import styles from './ConversationGraph.module.css'
@@ -88,6 +104,15 @@ export const ConversationGraph = memo(function ConversationGraph({
   })
   const multiSelectMode = useGraphPanel((state) => state.multiSelectMode)
   const selectedMergeIds = useGraphPanel((state) => state.selectedMergeIds)
+  const summaryMode = useGraphPanel((state) => state.summaryMode)
+  const summaryBatch = useChatStore((state) => state.summaryBatches[sessionId])
+  const activeSummaryCount = useChatStore(
+    (state) =>
+      Object.values(state.summarizing).filter((entry) => entry.sessionId === sessionId).length
+  )
+  const missingSummaryCount = useChatStore(
+    (state) => getMissingSummaryReplyIds(state, sessionId).length
+  )
   const positions = useLayout(topology)
   const definitions = useMemo(() => {
     const selected = new Set(selectedMergeIds)
@@ -192,6 +217,55 @@ export const ConversationGraph = memo(function ConversationGraph({
       >
         <Background gap={18} size={1.2} color="var(--dsw-alias-border-l2)" />
         <Panel position="top-left" className={styles.tools}>
+          <button
+            type="button"
+            aria-pressed={summaryMode}
+            title={t(summaryMode ? 'graphSummaryViewOnTooltip' : 'graphSummaryViewOffTooltip')}
+            onClick={toggleSummaryMode}
+          >
+            {t('graphSummaryView')}
+          </button>
+          {summaryBatch || activeSummaryCount > 0 ? (
+            <button
+              type="button"
+              aria-pressed={true}
+              title={t('graphStopSummaries')}
+              onClick={() => stopSessionSummaries(sessionId)}
+            >
+              {summaryBatch
+                ? t('graphSummarizingBatch', {
+                    done: summaryBatch.done,
+                    total: summaryBatch.total,
+                  })
+                : t('graphSummarizingCount', { count: activeSummaryCount })}
+            </button>
+          ) : missingSummaryCount > 0 ? (
+            <button
+              type="button"
+              title={t('graphSummarizeMissingTooltip', { count: missingSummaryCount })}
+              onClick={() => {
+                if (!ensureApiKey()) {
+                  return
+                }
+                if (!useGraphPanel.getState().summaryMode) {
+                  setSummaryMode(true)
+                }
+                void summarizeSession(sessionId).then((result) => {
+                  if (result.fatalError) {
+                    showToast({ key: describeSummaryError(result.fatalError), type: 'error' })
+                  } else if (result.failed > 0 && !result.aborted) {
+                    showToast({
+                      key: 'graphSummaryBatchPartialFailed',
+                      params: { count: result.failed },
+                      type: 'error',
+                    })
+                  }
+                })
+              }}
+            >
+              {t('graphSummarizeMissing', { count: missingSummaryCount })}
+            </button>
+          ) : null}
           <button type="button" aria-pressed={multiSelectMode} onClick={toggleMergeMode}>
             {t('graphSelect')}
           </button>

@@ -21,6 +21,7 @@ import { useChatStore } from '../../services/chat/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
+  setGraphAutoSummary,
   setLocale,
   setLocation,
   setThemePreference,
@@ -106,6 +107,7 @@ const SettingsContent = ({
               <LocaleSetting />
               <TtsVoiceSetting />
               <LocationSetting />
+              <GraphAutoSummarySetting />
             </>
           ) : (
             <>
@@ -314,6 +316,30 @@ const TtsVoiceSetting = () => {
             { value: 'tide', label: t('settingsTtsVoiceTide') },
           ]}
           onChange={setTtsVoice}
+        />
+      }
+    />
+  )
+}
+
+/** 对话图谱后台自动提炼摘要开关 */
+const GraphAutoSummarySetting = () => {
+  const t = useTranslate()
+  const graphAutoSummary = useSettings((state) => state.graphAutoSummary)
+  return (
+    <SettingCell
+      label={t('settingsGraphAutoSummary')}
+      description={t('settingsGraphAutoSummaryDescription')}
+      status={null}
+      action={
+        <Select
+          ariaLabel={t('settingsGraphAutoSummary')}
+          value={graphAutoSummary ? 'on' : 'off'}
+          options={[
+            { value: 'on', label: t('settingsOptionOn') },
+            { value: 'off', label: t('settingsOptionOff') },
+          ]}
+          onChange={(value) => setGraphAutoSummary(value === 'on')}
         />
       }
     />

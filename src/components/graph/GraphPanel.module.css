@@ -57,6 +57,11 @@
   gap: 4px;
 }
 
+.autoSummaryActive {
+  color: var(--dsw-alias-brand-text);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
+}
+
 .tabs {
   padding: 3px;
   border-radius: 8px;

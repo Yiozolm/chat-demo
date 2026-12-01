@@ -56,6 +56,11 @@ export type ArchiveTextAnchor = {
   start_offset?: number
 }
 
+export type ArchiveGraphSummary = {
+  question?: string
+  reply: string
+}
+
 export type ChatMessage = {
   /** 会话内自增 */
   id: number
@@ -72,6 +77,7 @@ export type ChatMessage = {
   fragments: Fragment[]
   anchor?: ArchiveTextAnchor
   merge_parent_ids?: number[]
+  graph_summary?: ArchiveGraphSummary
 }
 
 /** 用户的提问 */

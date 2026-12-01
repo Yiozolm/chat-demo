@@ -3,7 +3,12 @@ import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
 import type { ChatModel, CreateMessageRequest } from '../api/types.js'
-import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
+import {
+  classifyApiError,
+  extractFileIds,
+  getFileErrorCode,
+  isRetryableApiError,
+} from '../api/errors.js'
 import {
   cancelUpload,
   checkImageFileIds,
@@ -22,7 +27,7 @@ import {
   selectNodePath,
   selectVersion,
 } from './branches.js'
-import { reuseGraphTopology } from './graph.js'
+import { buildGraphTopology, reuseGraphTopology } from './graph.js'
 import * as db from './db.js'
 import {
   clearAllDrafts,
@@ -42,12 +47,14 @@ import {
   toMergedRequestMessages,
   toRequestMessages,
 } from './reply.js'
+import { generateGraphSummary, needsGraphSummary } from './summary.js'
 import {
   toSessionSummary,
   type AssistantMessage,
   type FileAttachment,
   type Message,
   type NodePosition,
+  type ReplyGraphSummary,
   type Session,
   type SessionSummary,
   type TextAnchor,
@@ -66,6 +73,8 @@ const SAFETY_CHECK = { level: 'high' } as const
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
+/** 批量补全历史图谱摘要的最大并发请求数，避免触发限流 */
+const SUMMARY_BATCH_CONCURRENCY = 3
 
 /** 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）。 */
 const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
@@ -95,6 +104,12 @@ export type ChatState = {
   activeId: string | null
   /** 正在生成的回复，以回复消息 ID 为键。 */
   streaming: Record<string, { sessionId: string; controller: AbortController }>
+  /** 正在后台提炼图谱摘要的回复，以回复消息 ID 为键。 */
+  summarizing: Record<string, { sessionId: string; controller: AbortController }>
+  /** 最近一次图谱摘要提炼失败的回复 ID（仅本次内存态，用于卡片展示重试）。 */
+  summaryErrors: Record<string, boolean>
+  /** 会话级批量补全摘要的进度，以会话 ID 为键。 */
+  summaryBatches: Record<string, { total: number; done: number }>
 }
 
 export const useChatStore = create<ChatState>(() => ({
@@ -107,6 +122,9 @@ export const useChatStore = create<ChatState>(() => ({
   sessionSaveErrors: {},
   activeId: null,
   streaming: {},
+  summarizing: {},
+  summaryErrors: {},
+  summaryBatches: {},
 }))
 
 const { getState: get, setState: set } = useChatStore
@@ -125,6 +143,46 @@ export const isReplyStreaming = (state: ChatState, replyId: string | null | unde
 export const isSessionStreaming = (state: ChatState, sessionId: string | null | undefined) =>
   sessionId != null &&
   Object.values(state.streaming).some((stream) => stream.sessionId === sessionId)
+
+export const isReplySummarizing = (state: ChatState, replyId: string | null | undefined) =>
+  replyId != null && Object.hasOwn(state.summarizing, replyId)
+
+export const isSessionSummarizing = (state: ChatState, sessionId: string | null | undefined) =>
+  sessionId != null &&
+  (Object.hasOwn(state.summaryBatches, sessionId) ||
+    Object.values(state.summarizing).some((entry) => entry.sessionId === sessionId))
+
+export const isReplySummaryError = (state: ChatState, replyId: string | null | undefined) =>
+  replyId != null && Object.hasOwn(state.summaryErrors, replyId)
+
+export const getMissingSummaryReplyIds = (state: ChatState, sessionId: string): string[] => {
+  const session = state.sessionCache[sessionId]
+  if (!session) {
+    return []
+  }
+  const byId = getMessageIndex(session)
+  const missing: string[] = []
+  for (const node of buildGraphTopology(session).nodes) {
+    if (
+      node.replyId === null ||
+      isReplyStreaming(state, node.replyId) ||
+      isReplySummarizing(state, node.replyId)
+    ) {
+      continue
+    }
+    const question = byId.get(node.questionId)
+    const reply = byId.get(node.replyId)
+    if (
+      question?.role === 'user' &&
+      reply?.role === 'assistant' &&
+      !reply.graphSummary &&
+      needsGraphSummary(question, reply)
+    ) {
+      missing.push(reply.id)
+    }
+  }
+  return missing
+}
 
 export const getVisibleStreamingReplyId = (state: ChatState, session: Session | undefined) => {
   if (!session || !isSessionStreaming(state, session.id)) {
@@ -146,6 +204,7 @@ const pendingFiles = new Map<string, db.StoredFile[]>()
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, { sessionId: string; flush: () => void }>()
+const sessionSummaryBatches = new Map<string, AbortController>()
 let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
@@ -164,6 +223,7 @@ const trimSessionCache = () => {
       (id) =>
         id !== state.activeId &&
         !isSessionStreaming(state, id) &&
+        !isSessionSummarizing(state, id) &&
         !unsavedSessions.has(id) &&
         !deletingSessions.has(id)
     )
@@ -405,13 +465,15 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
   return load.promise
 }
 
-/** 等所有回复的收尾（落盘）完成 */
+/** 等所有回复与后台摘要的收尾（落盘）完成 */
 const waitForIdle = (sessionId?: string) =>
   new Promise<void>((resolve) => {
     const isIdle = (state: ChatState) =>
       sessionId === undefined
-        ? Object.keys(state.streaming).length === 0
-        : !isSessionStreaming(state, sessionId)
+        ? Object.keys(state.streaming).length === 0 &&
+          Object.keys(state.summarizing).length === 0 &&
+          Object.keys(state.summaryBatches).length === 0
+        : !isSessionStreaming(state, sessionId) && !isSessionSummarizing(state, sessionId)
     if (isIdle(get())) {
       resolve()
       return
@@ -435,6 +497,12 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
   set({ importingHistory: true })
   try {
     for (const { controller } of Object.values(get().streaming)) {
+      controller.abort()
+    }
+    for (const controller of sessionSummaryBatches.values()) {
+      controller.abort()
+    }
+    for (const { controller } of Object.values(get().summarizing)) {
       controller.abort()
     }
     // 已开始的单条删除先同步到内存，避免本次替换失败后列表残留已被删除的记录。
@@ -464,6 +532,8 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
       sessionLoadErrors: {},
       sessionSaveErrors: {},
       activeId: null,
+      summaryErrors: {},
+      summaryBatches: {},
     })
     return summaries.length
   } finally {
@@ -539,7 +609,8 @@ const removeSessionData = async (id: string): Promise<boolean> => {
         controller.abort()
       }
     }
-    // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
+    stopSessionSummaries(id)
+    // 等本会话的流与后台摘要收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
     if (epoch !== historyEpoch) {
       return false
@@ -553,6 +624,11 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     unsavedSessions.delete(id)
     pendingFiles.delete(id)
     clearDraft(id)
+    const removedReplyIds = new Set(
+      getSession(id)?.messages.flatMap((message) =>
+        message.role === 'assistant' ? [message.id] : []
+      ) ?? []
+    )
     set((state) => ({
       sessions: state.sessions.filter((session) => session.id !== id),
       sessionCache: Object.fromEntries(
@@ -564,6 +640,15 @@ const removeSessionData = async (id: string): Promise<boolean> => {
       sessionSaveErrors: Object.fromEntries(
         Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
       ),
+      summaryErrors:
+        removedReplyIds.size > 0
+          ? Object.fromEntries(
+              Object.entries(state.summaryErrors).filter(([key]) => !removedReplyIds.has(key))
+            )
+          : state.summaryErrors,
+      summaryBatches: Object.hasOwn(state.summaryBatches, id)
+        ? Object.fromEntries(Object.entries(state.summaryBatches).filter(([key]) => key !== id))
+        : state.summaryBatches,
       activeId: state.activeId === id ? null : state.activeId,
     }))
     return true
@@ -911,6 +996,7 @@ export const continueReply = (sessionId: string, messageId: string) => {
     return
   }
   const { thinking, search } = useSettings.getState()
+  stopReplySummary(messageId)
   const reply: AssistantMessage = {
     ...previous,
     // 未记录请求配置的回复，续写时使用默认模型和当前开关。
@@ -918,10 +1004,20 @@ export const continueReply = (sessionId: string, messageId: string) => {
     thinking: previous.thinking ?? thinking,
     search: previous.search ?? search,
     status: 'pending',
+    graphSummary: undefined,
     stopReason: undefined,
     stopDetails: undefined,
     error: undefined,
   }
+  set((state) =>
+    Object.hasOwn(state.summaryErrors, messageId)
+      ? {
+          summaryErrors: Object.fromEntries(
+            Object.entries(state.summaryErrors).filter(([key]) => key !== messageId)
+          ),
+        }
+      : state
+  )
   updateReply(sessionId, reply)
   updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
   persist(sessionId)
@@ -1197,6 +1293,7 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
+  const epoch = historyEpoch
   const controller = new AbortController()
   const session = getSession(sessionId)
   const mergeParentIds = request.mergeParentIds ?? request.question.mergeParentIds
@@ -1345,5 +1442,242 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         Object.entries(state.streaming).filter(([id]) => id !== initial.id)
       ),
     }))
+    if (
+      epoch === historyEpoch &&
+      reply.status === 'done' &&
+      !get().importingHistory &&
+      !deletingSessions.has(sessionId) &&
+      useSettings.getState().graphAutoSummary &&
+      useSettings.getState().apiKey?.trim()
+    ) {
+      const latestSession = getSession(sessionId)
+      const byId = latestSession ? getMessageIndex(latestSession) : undefined
+      const latestReply = byId?.get(reply.id)
+      const latestQuestion =
+        latestReply?.role === 'assistant' && latestReply.parentId != null
+          ? byId?.get(latestReply.parentId)
+          : undefined
+      if (
+        latestQuestion?.role === 'user' &&
+        latestReply?.role === 'assistant' &&
+        needsGraphSummary(latestQuestion, latestReply)
+      ) {
+        void summarizeReply(sessionId, latestReply.id)
+      }
+    }
+  }
+}
+
+const saveReplySummary = (sessionId: string, replyId: string, graphSummary: ReplyGraphSummary) => {
+  updateSession(sessionId, (session) =>
+    reuseGraphTopology(session, {
+      ...session,
+      messages: session.messages.map((message) =>
+        message.id === replyId && message.role === 'assistant'
+          ? { ...message, graphSummary }
+          : message
+      ),
+    })
+  )
+  persist(sessionId)
+}
+
+export const stopReplySummary = (replyId: string) => {
+  const state = get()
+  if (isReplySummarizing(state, replyId)) {
+    state.summarizing[replyId].controller.abort()
+  }
+}
+
+export const stopSessionSummaries = (sessionId: string) => {
+  sessionSummaryBatches.get(sessionId)?.abort()
+  for (const entry of Object.values(get().summarizing)) {
+    if (entry.sessionId === sessionId) {
+      entry.controller.abort()
+    }
+  }
+}
+
+export type SummaryResult = { ok: true } | { ok: false; aborted?: boolean; error?: unknown }
+
+/** 为单条回复后台提炼对话图谱摘要；不改变消息顺序、拓扑结构或会话更新时间。 */
+export const summarizeReply = async (
+  sessionId: string,
+  replyId: string,
+  options?: { force?: boolean; signal?: AbortSignal }
+): Promise<SummaryResult> => {
+  const state = get()
+  if (
+    state.importingHistory ||
+    deletingSessions.has(sessionId) ||
+    isReplyStreaming(state, replyId) ||
+    isReplySummarizing(state, replyId)
+  ) {
+    return { ok: false }
+  }
+  const apiKey = useSettings.getState().apiKey?.trim()
+  if (!apiKey) {
+    return { ok: false }
+  }
+  const session = getSession(sessionId)
+  if (!session) {
+    return { ok: false }
+  }
+  const byId = getMessageIndex(session)
+  const reply = byId.get(replyId)
+  const question = reply?.parentId != null ? byId.get(reply.parentId) : undefined
+  if (question?.role !== 'user' || reply?.role !== 'assistant' || !isUsableReply(reply)) {
+    return { ok: false }
+  }
+  if (!options?.force && reply.graphSummary) {
+    return { ok: true }
+  }
+  if (options?.signal?.aborted) {
+    return { ok: false, aborted: true }
+  }
+
+  const epoch = historyEpoch
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort()
+  options?.signal?.addEventListener('abort', onParentAbort, { once: true })
+
+  set((current) => ({
+    summarizing: { ...current.summarizing, [replyId]: { sessionId, controller } },
+    summaryErrors: Object.hasOwn(current.summaryErrors, replyId)
+      ? Object.fromEntries(Object.entries(current.summaryErrors).filter(([key]) => key !== replyId))
+      : current.summaryErrors,
+  }))
+
+  try {
+    const summary = await generateGraphSummary(apiKey, question, reply, controller.signal)
+    if (
+      epoch !== historyEpoch ||
+      controller.signal.aborted ||
+      get().importingHistory ||
+      deletingSessions.has(sessionId) ||
+      isReplyStreaming(get(), replyId)
+    ) {
+      return { ok: false, aborted: true }
+    }
+    const latestSession = getSession(sessionId)
+    const latestReply = latestSession ? getMessageIndex(latestSession).get(replyId) : undefined
+    if (latestReply?.role !== 'assistant') {
+      return { ok: false }
+    }
+    saveReplySummary(sessionId, replyId, summary)
+    return { ok: true }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return { ok: false, aborted: true }
+    }
+    if (epoch === historyEpoch && !get().importingHistory && !deletingSessions.has(sessionId)) {
+      set((current) => ({
+        summaryErrors: { ...current.summaryErrors, [replyId]: true },
+      }))
+    }
+    return { ok: false, error }
+  } finally {
+    options?.signal?.removeEventListener('abort', onParentAbort)
+    set((current) => ({
+      summarizing: Object.fromEntries(
+        Object.entries(current.summarizing).filter(([id]) => id !== replyId)
+      ),
+    }))
+    trimSessionCache()
+  }
+}
+
+export type BatchSummaryResult = {
+  summarized: number
+  failed: number
+  aborted: boolean
+  fatalError?: unknown
+}
+
+/** 批量为当前会话中尚未摘要的历史长回复生成精简摘要（限并发、可随时中止）。 */
+export const summarizeSession = async (sessionId: string): Promise<BatchSummaryResult> => {
+  const state = get()
+  if (
+    state.importingHistory ||
+    deletingSessions.has(sessionId) ||
+    sessionSummaryBatches.has(sessionId)
+  ) {
+    return { summarized: 0, failed: 0, aborted: false }
+  }
+  const targets = getMissingSummaryReplyIds(state, sessionId)
+  if (targets.length === 0) {
+    return { summarized: 0, failed: 0, aborted: false }
+  }
+
+  const batchController = new AbortController()
+  sessionSummaryBatches.set(sessionId, batchController)
+  set((current) => ({
+    summaryBatches: {
+      ...current.summaryBatches,
+      [sessionId]: { total: targets.length, done: 0 },
+    },
+  }))
+
+  let cursor = 0
+  let summarized = 0
+  let failed = 0
+  let fatalError: unknown
+
+  const runWorker = async () => {
+    while (!batchController.signal.aborted) {
+      const index = cursor
+      cursor += 1
+      if (index >= targets.length) {
+        return
+      }
+      const replyId = targets[index]
+      const result = await summarizeReply(sessionId, replyId, { signal: batchController.signal })
+      if (result.ok) {
+        summarized += 1
+      } else if (!result.aborted) {
+        failed += 1
+        const condition = classifyApiError(result.error)
+        if (
+          condition === 'unauthorized' ||
+          condition === 'insufficientBalance' ||
+          condition === 'rateLimited'
+        ) {
+          fatalError ??= result.error
+          batchController.abort()
+        }
+      }
+      set((current) => {
+        const batch = current.summaryBatches[sessionId]
+        return batch
+          ? {
+              summaryBatches: {
+                ...current.summaryBatches,
+                [sessionId]: { ...batch, done: Math.min(batch.total, batch.done + 1) },
+              },
+            }
+          : current
+      })
+    }
+  }
+
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(SUMMARY_BATCH_CONCURRENCY, targets.length) }, runWorker)
+    )
+    return { summarized, failed, aborted: batchController.signal.aborted, fatalError }
+  } finally {
+    if (sessionSummaryBatches.get(sessionId) === batchController) {
+      sessionSummaryBatches.delete(sessionId)
+    }
+    set((current) =>
+      Object.hasOwn(current.summaryBatches, sessionId)
+        ? {
+            summaryBatches: Object.fromEntries(
+              Object.entries(current.summaryBatches).filter(([key]) => key !== sessionId)
+            ),
+          }
+        : current
+    )
+    trimSessionCache()
   }
 }

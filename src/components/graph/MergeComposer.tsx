@@ -18,11 +18,14 @@ export const MergeComposer = ({ sessionId }: { sessionId: string }) => {
   const t = useTranslate()
   const [draft, setDraft] = useState('')
   const selectedMergeIds = useGraphPanel((state) => state.selectedMergeIds)
+  const summaryMode = useGraphPanel((state) => state.summaryMode)
   const importing = useChatStore((state) => state.importingHistory)
   const preserveReadingPosition = useContext(PreserveReadingPositionContext)
   const titles = useChatStore(
     useShallow((state) =>
-      selectedMergeIds.map((id) => getSourceQuestionSnippet(state.sessionCache[sessionId], id))
+      selectedMergeIds.map((id) =>
+        getSourceQuestionSnippet(state.sessionCache[sessionId], id, summaryMode)
+      )
     )
   )
   const eligible = useChatStore((state) =>

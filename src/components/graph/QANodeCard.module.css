@@ -70,6 +70,27 @@
   line-height: 16px;
 }
 
+.summarizedSnippet {
+  color: var(--dsw-alias-label-primary);
+}
+
+.summaryTooltip {
+  max-width: 280px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.summaryTooltipTitle {
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.summaryBadge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--dsw-alias-brand-text);
+}
+
 .meta {
   gap: 8px;
   color: var(--dsw-alias-label-secondary);
@@ -102,10 +123,17 @@
   }
 }
 
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .action {
   display: grid;
   place-items: center;
-  margin-left: auto;
+  min-height: 18px;
   padding: 1px 4px;
   border: 0;
   border-radius: 4px;
@@ -118,13 +146,41 @@
   color: var(--dsw-alias-brand-text);
 }
 
+.actionError {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.revealAction {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.card:hover .revealAction,
+.card:focus-within .revealAction,
+.revealAction:focus-visible {
+  opacity: 1;
+}
+
+.spinning > svg {
+  width: 12px;
+  height: 12px;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .port {
   pointer-events: none;
   opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dot.live {
+  .dot.live,
+  .spinning > svg {
     animation: none;
   }
 }

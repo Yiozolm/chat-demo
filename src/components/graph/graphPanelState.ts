@@ -14,6 +14,7 @@ type GraphPanelState = {
   maximized: boolean
   mobileOpen: boolean
   activeTab: 'graph' | 'search'
+  summaryMode: boolean
   multiSelectMode: boolean
   selectedMergeIds: string[]
   scrollTargetMessageId: string | null
@@ -23,6 +24,7 @@ export const GRAPH_MIN_WIDTH = 280
 export const GRAPH_MAX_WIDTH = 680
 const DEFAULT_WIDTH = 380
 const WIDTH_KEY = 'chat-demo:graph-width'
+const SUMMARY_MODE_KEY = 'chat-demo:graph-summary-mode'
 export const clampGraphWidth = (width: number) =>
   Number.isFinite(width)
     ? Math.min(GRAPH_MAX_WIDTH, Math.max(GRAPH_MIN_WIDTH, width))
@@ -36,16 +38,38 @@ const readWidth = () => {
   }
 }
 
+const readSummaryMode = () => {
+  try {
+    return localStorage.getItem(SUMMARY_MODE_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+
 export const useGraphPanel = create<GraphPanelState>(() => ({
   open: true,
   width: readWidth(),
   maximized: false,
   mobileOpen: false,
   activeTab: 'graph',
+  summaryMode: readSummaryMode(),
   multiSelectMode: false,
   selectedMergeIds: [],
   scrollTargetMessageId: null,
 }))
+
+export const setSummaryMode = (summaryMode: boolean) => {
+  useGraphPanel.setState({ summaryMode })
+  try {
+    localStorage.setItem(SUMMARY_MODE_KEY, String(summaryMode))
+  } catch {
+    // Storage may be unavailable, but switching still works for this tab.
+  }
+}
+
+export const toggleSummaryMode = () => {
+  setSummaryMode(!useGraphPanel.getState().summaryMode)
+}
 
 export const setGraphWidth = (width: number) => {
   const next = clampGraphWidth(width)
